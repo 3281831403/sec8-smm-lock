@@ -87,7 +87,7 @@ def parse_write(text):
         raise TraceError("sequence starts at one")
     if reg not in REGISTERS:
         raise TraceError("unknown register: %s" % reg)
-    if not re.fullmatch(r"0[xX][0-9a-fA-F]+", value_text):
+    if not HEX_VALUE.fullmatch(value_text):
         raise TraceError("value must be 0x plus eight lowercase hex digits")
     return Write(seq=seq, reg=reg, value=int(value_text[2:], 16))
 
@@ -103,7 +103,7 @@ def parse_trace(text):
         if not line or line.startswith("#"):
             continue
         write = parse_write(line)
-        if write.seq < expected:
+        if write.seq != expected:
             raise TraceError("sequence must increase by one from one")
         expected += 1
         writes.append(write)
@@ -161,7 +161,6 @@ def _required_met(name, state):
 
 def apply_write(state, write, policy):
     """Replay one register write; rejected writes leave the state untouched."""
-    state.accepted += 1
     if write.reg not in policy.allowed:
         state.rejected += 1
         return Event(
@@ -169,11 +168,10 @@ def apply_write(state, write, policy):
             reason="register is not allowed by policy",
         )
     current = state.regs.get(write.reg, 0)
-    state.regs[write.reg] = write.value
     frozen = False
     if write.reg == "TSEG" and _bit(state.regs.get("SMRAMC", 0), SMRAMC_LOCK):
         frozen = True
-    if write.reg in LOCK_REGISTERS and _bit(current, LOCK_BITS["SMM_FEAT"]):
+    if write.reg in LOCK_REGISTERS and _bit(current, LOCK_BITS[write.reg]):
         frozen = True
     if frozen:
         state.rejected += 1
@@ -184,7 +182,7 @@ def apply_write(state, write, policy):
     if write.reg == "SMRAMC" and _bit(write.value, SMRAMC_LOCK):
         missing = [
             name
-            for name in ("SMM_FEAT",)
+            for name in ("SMM_FEAT", "BIOS_WP")
             if not _bit(state.regs.get(name, 0), LOCK_BITS[name])
         ]
         if missing:
@@ -199,7 +197,7 @@ def apply_write(state, write, policy):
     if (
         write.reg == "SMM_CTL"
         and _bit(write.value, SMM_ENABLE)
-        and not _bit(state.regs.get("SMM_FEAT", 0), LOCK_BITS["SMM_FEAT"])
+        and not _bit(state.regs.get("SMRAMC", 0), SMRAMC_LOCK)
     ):
         state.rejected += 1
         state.violations.append("SMM enabled before SMRAMC was locked")
@@ -209,20 +207,21 @@ def apply_write(state, write, policy):
         )
     if write.reg == "TSEG":
         size = write.value & 0xFF
-        base = (write.value >> 8) * 0x1000
+        base = (write.value >> 8) << 12
         if size not in TSEG_SIZES:
             state.rejected += 1
             return Event(
                 seq=write.seq, reg=write.reg, value=write.value, action="reject",
                 reason="TSEG size must be one of 1,2,4,8,16,32 MiB",
             )
-        if size and (base == 0 or base % 0x1000):
+        if base == 0 or base % (size << 20):
             state.rejected += 1
             return Event(
                 seq=write.seq, reg=write.reg, value=write.value, action="reject",
                 reason="TSEG base is not aligned to its size",
             )
     state.regs[write.reg] = write.value
+    state.accepted += 1
     return Event(seq=write.seq, reg=write.reg, value=write.value, action="accept")
 
 
@@ -238,7 +237,7 @@ def evaluate(trace_text, policy_text):
     for write in writes:
         events.append(apply_write(state, write, policy))
     violations = list(state.violations)
-    for name in ("SMRAMC",):
+    for name in policy.required:
         if not _required_met(name, state):
             violations.append("required register not locked: %s" % name)
     base_locked = all(_required_met(name, state) for name in LOCK_REGISTERS)
@@ -255,7 +254,7 @@ def evaluate(trace_text, policy_text):
 
 def encode_verdict(report):
     """Render the verdict and the SMRAM lock state as one stable line."""
-    smramc = "locked" if report.final.get("SMRAMC", 0) & 0x08 else "open"
+    smramc = "locked" if report.final.get("SMRAMC", 0) & SMRAMC_LOCK else "open"
     return "verdict=%s smramc=%s accepted=%d rejected=%d violations=%d" % (
         report.verdict,
         smramc,
